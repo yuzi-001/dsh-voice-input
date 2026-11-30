@@ -1,0 +1,31 @@
+{
+  "name": "dsh-voice-input",
+  "version": "0.9.5",
+  "description": "DSH 语音输入：点一下进通话模式，一直听，说「执行」才发出。转写交给宿主自带识别器，不录音不联网。",
+  "type": "module",
+  "main": "lib/index.js",
+  "files": [
+    "lib",
+    "client",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "voice",
+    "speech-to-text",
+    "sensevoice",
+    "voice-input"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=18"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

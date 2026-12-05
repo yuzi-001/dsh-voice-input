@@ -11,9 +11,16 @@
   if (window.__dshVoiceInput) return
   window.__dshVoiceInput = true
 
+  const VERSION = window.__DVI_VER__ || 'dev'
   const ENDPOINT = '/dsh-voice-input/stt'
   const SAMPLE_RATE = 16000
-  const TRIGGER = /(执行|动手|开始吧|开始干|就这么办|就这么定|照做|上吧|干吧|办了它|去办|开始执行|\bexecute\b|\bgo ahead\b|\bdo it\b|\brun it\b|\bsubmit\b)/i
+
+  // 明确话：说到这些词才把攒下的内容发出去。
+  const TRIGGER = /(执行|进行执行|执行吧|执行啊|执行一下|动手|开始吧|开始干|开始执行|就这么办|就这么定|照做|上吧|干吧|办了吧|办了它|去办|发送|提交|发出去|\bexecute\b|\bgo ahead\b|\bdo it\b|\brun it\b|\bsubmit\b|\bgo\b)/i
+
+  // 识别常把「执行」认成这些音近词（尤其段被切短的时候）。
+  const TRIGGER_FUZZY = /(执|直|支|制|职|知)(行|型|信|幸|性|兴|星)/
+
   const MAX_BUFFER = 3000
 
   // 记下所有挂到页面上的监听与元素：脚本换新版本时要把旧的整段拆掉，不能留两份。
@@ -34,6 +41,7 @@
     recorder: null,
     ctx: null,
     analyser: null,
+    gain: null,
     raf: 0,
     segments: 0,
     buffer: '',
@@ -41,6 +49,7 @@
     busy: false,
     hidden: false,
     lastVoiceAt: 0,
+    lastSegAt: 0,
   }
 
   /* ---------- 样式 ---------- */
@@ -97,20 +106,6 @@
   }
 
   /** 官方那个录音按钮：优先认 data-voice-activity，其次按文案认。 */
-  function officialMic(card) {
-    const scope = card || document
-    const marked = scope.querySelector('[data-voice-activity]')
-    if (marked) return marked
-    const list = scope.querySelectorAll('button, [role="button"]')
-    for (let i = 0; i < list.length; i++) {
-      const b = list[i]
-      const label = (b.getAttribute('aria-label') || b.title || '').trim()
-      if (/(语音|录音|按住说话|voice|speech|mic)/i.test(label)) return b
-    }
-    return null
-  }
-
-  /** 官方录音按钮在不在，或者眼前这个点击是不是落在它身上。 */
   function officialMic(scope) {
     const s = scope || document
     const marked = s.querySelector('[data-voice-activity]')
@@ -224,6 +219,13 @@
     dot.classList.toggle('on', !!on)
   }
 
+  /** 每认出一段话，红点闪一下：让他看得见"听见了"，不用猜。 */
+  function pulseDot() {
+    if (!dot) return
+    dot.classList.add('on')
+    setTimeout(() => syncDot(), 260)
+  }
+
   function flash(msg, ms) {
     if (!hint) return
     hint.textContent = msg
@@ -251,18 +253,24 @@
       state.stream = stream
       state.ctx = new (window.AudioContext || window.webkitAudioContext)()
       const src = state.ctx.createMediaStreamSource(stream)
+      // 小声说话也要能进到识别里：先给一道固定增益，再去分析音量。
+      const gain = state.ctx.createGain()
+      gain.gain.value = 1.6
+      state.gain = gain
       state.analyser = state.ctx.createAnalyser()
       state.analyser.fftSize = 1024
       state.analyser.smoothingTimeConstant = 0.2
-      src.connect(state.analyser)
+      src.connect(gain)
+      gain.connect(state.analyser)
 
       state.mode = 'call'
       state.buffer = ''
       state.segments = 0
+      state.lastSegAt = 0
       btn.classList.add('call')
       btn.textContent = '■'
       syncDot()
-      flash('通话中 v0.9.2。说完说「执行」或 execute 我才动手')
+      flash('通话中 v' + VERSION + '。说完说「执行」或 execute 我才动手')
       listenLoop()
     } catch (err) {
       flash('麦克风打不开：' + (err && err.message ? err.message : err), 5000)
@@ -279,6 +287,8 @@
     state.recorder = null
     if (state.stream) state.stream.getTracks().forEach((t) => t.stop())
     state.stream = null
+    if (state.gain) { try { state.gain.disconnect() } catch (e) { /* ignore */ } }
+    state.gain = null
     if (state.ctx) { try { state.ctx.close() } catch (e) { /* ignore */ } }
     state.ctx = null
     if (btn) { btn.classList.remove('call'); btn.textContent = '🎙' }
@@ -294,7 +304,7 @@
     rec.ondataavailable = (e) => { if (e.data && e.data.size) chunks.push(e.data) }
     rec.onstop = () => {
       const blob = new Blob(chunks, { type: rec.mimeType || 'audio/webm' })
-      if (blob.size > 1200) handleSegment(blob)
+      if (blob.size > 500) handleSegment(blob)
     }
     state.recorder = rec
     rec.start()
@@ -306,7 +316,7 @@
     if (rec && rec.state !== 'inactive') rec.stop()
   }
 
-  /** 一直听：有声开始录，静下来 0.9 秒切一段。 */
+  /** 一直听：有声开始录，静下来 1.1 秒切一段。 */
   function listenLoop() {
     const buf = new Float32Array(state.analyser.fftSize)
     let speaking = false
@@ -314,6 +324,7 @@
     let segStart = 0
     let noise = 0
     let noiseSamples = 0
+    let hot = 0 // 连续超过阈值的帧数：防止一下杂音就开录
 
     const tick = () => {
       if (state.mode !== 'call') return
@@ -330,17 +341,21 @@
       for (let i = 0; i < buf.length; i++) sum += buf[i] * buf[i]
       const rms = Math.sqrt(sum / buf.length)
 
-      if (noiseSamples < 12) {
+      if (noiseSamples < 20) {
         noise = (noise * noiseSamples + rms) / (noiseSamples + 1)
         noiseSamples++
       }
 
-      const threshold = Math.max(0.006, noise * 2.2)
+      // 门槛比原来低一截：宁可多录，也别把他的半句话挡在外面。
+      const threshold = Math.max(0.004, noise * 1.8)
       const now = performance.now()
 
       if (!speaking) {
-        if (rms > threshold) {
+        if (rms > threshold) hot++
+        else hot = 0
+        if (hot >= 2) {
           speaking = true
+          hot = 0
           quietSince = 0
           segStart = now
           startSegment()
@@ -352,11 +367,22 @@
       else if (!quietSince) quietSince = now
 
       const tooLong = now - segStart > 20000
-      const quietEnough = quietSince && now - quietSince > 900
+      const quietEnough = quietSince && now - quietSince > 1100
       if (tooLong || quietEnough) {
+        // 录了不到 0.25 秒就当作杂音，别送去识别
+        const tooShort = now - segStart < 250
         speaking = false
         quietSince = 0
-        endSegment()
+        if (tooShort) {
+          const rec = state.recorder
+          state.recorder = null
+          if (rec && rec.state !== 'inactive') {
+            rec.onstop = null
+            try { rec.stop() } catch (e) {}
+          }
+        } else {
+          endSegment()
+        }
       }
     }
 
@@ -408,12 +434,34 @@
   }
 
   /** 每认出一段话，交给外面（本地扩展自己决定要不要存）。 */
-  const segmentHooks = []
+  // 挂在 window 上，脚本自换新版本时不会被清掉。
+  const segmentHooks = (window.__DVI_HOOKS__ = window.__DVI_HOOKS__ || [])
   function emitSegment(blob, text, exec) {
     for (let i = 0; i < segmentHooks.length; i++) {
       try { segmentHooks[i](blob, text, exec) } catch (e) {}
     }
-    try { window.__DVI__ && typeof window.__DVI__.onSegment === 'function' && window.__DVI__.onSegment(blob, text, exec) } catch (e) {}
+  }
+
+  /** 问一次识别服务；认不出字就换中文模式再问一次。 */
+  async function askStt(wav, lang) {
+    const url = lang ? ENDPOINT + '?lang=' + encodeURIComponent(lang) : ENDPOINT
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'audio/wav' },
+      body: wav,
+    })
+    if (!res.ok) {
+      const t = await res.text().catch(() => '')
+      throw new Error('HTTP ' + res.status + ' ' + t.slice(0, 120))
+    }
+    const data = await res.json()
+    return String(data.text || '').trim()
+  }
+
+  /** 去掉所有空白再判触发词：段与段之间原本会插空格，会把「执行」拆开。 */
+  function hitTrigger(text) {
+    const flat = text.replace(/\s+/g, '')
+    return TRIGGER.test(flat) || TRIGGER_FUZZY.test(flat)
   }
 
   async function handleSegment(blob) {
@@ -421,38 +469,36 @@
     state.busy = true
     try {
       const wav = await toWav(blob)
-      const res = await fetch(ENDPOINT, {
-        method: 'POST',
-        headers: { 'Content-Type': 'audio/wav' },
-        body: wav,
-      })
-      if (!res.ok) {
-        const t = await res.text().catch(() => '')
-        throw new Error('HTTP ' + res.status + ' ' + t.slice(0, 120))
+      let text = await askStt(wav, '')
+      if (text.length < 2) {
+        // 第一次没听出字，钉成中文再试一次（短句、口音重的容易第一次空手）
+        text = await askStt(wav, 'zh').catch(() => '')
       }
-      const data = await res.json()
-      const text = String(data.text || '').trim()
       // 只留真说出话的段：认不出字的就是环境噪音，不落盘。
       if (text.length < 2) return
       // 认出字才算"有人说话"，静默计时要看这个，不是看有没有声音
       state.lastVoiceAt = Date.now()
-      const exec = TRIGGER.test(state.buffer + ' ' + text)
+
+      const now = Date.now()
+      const near = state.lastSegAt && now - state.lastSegAt < 1500
+      state.lastSegAt = now
+      // 间隔短的两段直接拼上，不加空格：他常被切在词中间
+      state.buffer = (near ? state.buffer + text : state.buffer + ' ' + text).trim().slice(-MAX_BUFFER)
+
+      const exec = hitTrigger(state.buffer)
       emitSegment(blob, text, exec)
       state.segments++
-      state.buffer = (state.buffer + ' ' + text).trim().slice(-MAX_BUFFER)
-      maybeCommit()
+      pulseDot()
+      if (exec) {
+        const out = state.buffer.trim()
+        state.buffer = ''
+        submit(out)
+      }
     } catch (err) {
       flash('转写失败：' + (err && err.message ? err.message : err), 4000)
     } finally {
       state.busy = false
     }
-  }
-
-  function maybeCommit() {
-    if (!TRIGGER.test(state.buffer)) return
-    const text = state.buffer.trim()
-    state.buffer = ''
-    submit(text)
   }
 
   /* ---------- 发出去 ---------- */
@@ -625,6 +671,8 @@
       window.__DVI_VER__ = info.version
       const wasCalling = state.mode === 'call'
       dispose()
+      // dispose 只拆界面，不清这个防重入标记；不清掉的话新代码一进门就被 return 掉。
+      window.__dshVoiceInput = false
       try {
         new Function(src)()
         if (wasCalling) {
@@ -651,7 +699,7 @@
   try {
     window.__DVI__ = {
       onSegment: function (fn) {
-        if (typeof fn === 'function') segmentHooks.push(fn)
+        if (typeof fn === 'function' && segmentHooks.indexOf(fn) < 0) segmentHooks.push(fn)
       },
       version: VERSION,
     }

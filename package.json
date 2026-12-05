@@ -1,6 +1,6 @@
 {
   "name": "dsh-voice-input",
-  "version": "0.9.5",
+  "version": "0.10.0",
   "description": "DSH 语音输入：点一下进通话模式，一直听，说「执行」才发出。转写交给宿主自带识别器，不录音不联网。",
   "type": "module",
   "main": "lib/index.js",

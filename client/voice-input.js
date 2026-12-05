@@ -692,8 +692,19 @@
   setTimeout(selfUpdate, 8000)
   setInterval(selfUpdate, 30000)
 
+  /** 顺手把本地私有扩展拉进来（仓库里没有这个文件，404 就当没装）。 */
+  function loadLocalOverlay() {
+    if (document.getElementById('dvi-local')) return
+    const s = document.createElement('script')
+    s.id = 'dvi-local'
+    s.src = '/dsh-voice-input/local.js'
+    s.onerror = () => { /* 公开版没有这个路由，正常 */ }
+    document.body.appendChild(s)
+  }
+
   if (document.readyState === 'loading') on(document, 'DOMContentLoaded', buildUi)
   else buildUi()
+  loadLocalOverlay()
 
   // 给页面上的本地扩展留个挂点：每认出一段话会回调一次 (blob, text, exec)。
   try {
